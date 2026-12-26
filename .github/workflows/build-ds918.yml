@@ -1,0 +1,133 @@
+name: MoviePilot SPK | DS918+ (DSM 7.2 x86_64) 自动构建
+# 基于 tbc0309/moviepilot-spk (MIT License) 的工作流裁剪，仅构建 DS918+ 所需目标
+
+on:
+  schedule:
+    - cron: "13 * * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "上游 MoviePilot 版本，留空自动获取最新 Release"
+        required: false
+        type: string
+  repository_dispatch:
+    types: [upstream-release]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: moviepilot-spk-ds918
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      should_build: ${{ steps.version.outputs.should_build }}
+    steps:
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          version="${REQUESTED}"
+          [ -n "${version}" ] || version="$(gh api repos/jxxghp/MoviePilot/releases/latest --jq '.tag_name | ltrimstr("v")')"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          tag="moviepilot-v${version}"
+          if [ "${GITHUB_EVENT_NAME}" = schedule ] && \
+             gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+  cross:
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          path: .spksrc-cache
+          key: moviepilot-spksrc-x64-DSM7.2-v2
+          restore-keys: |
+            moviepilot-spksrc-x64-DSM7.2-
+      - name: 交叉编译必要的原生 Python 依赖
+        run: bash scripts/test_python_crosscompile.sh x64 7.2 "${{ needs.resolve.outputs.version }}"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: moviepilot-cross-wheel-x86_64-DSM7.2
+          path: cross-wheels-7.2/
+          if-no-files-found: error
+
+  build:
+    needs: [resolve, cross]
+    if: needs.resolve.outputs.should_build == 'true' && needs.cross.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v6
+        with:
+          name: moviepilot-cross-wheel-x86_64-DSM7.2
+          path: cross-wheels-7.2
+      - name: 构建 DSM 7.2 的 PyAV 原生依赖
+        run: |
+          mkdir -p pyav-test native-plugin-wheels
+          docker run --rm -v "$PWD:/repo:ro" -v "$PWD/pyav-test:/work" \
+            quay.io/pypa/manylinux_2_28_x86_64:latest \
+            bash /repo/scripts/test_pyav.sh
+          cp pyav-test/pyav-report/av-12.3.0-*.whl native-plugin-wheels/
+      - name: 构建完整 SPK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/build_moviepilot.sh "${{ needs.resolve.outputs.version }}" x86_64 7.2
+      - uses: actions/upload-artifact@v5
+        with:
+          name: moviepilot-spk-x86_64-DSM7.2
+          path: dist/7.2/x86_64/*.spk
+          if-no-files-found: error
+
+  release:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_build == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: moviepilot-spk-x86_64-DSM7.2
+          path: release-assets
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          tag="moviepilot-v${VERSION}"
+          count="$(find release-assets -maxdepth 1 -type f -name '*.spk' | wc -l)"
+          [ "${count}" -eq 1 ] || { echo "SPK 数量异常：${count}/1"; exit 1; }
+          gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 && \
+            gh release delete "${tag}" --yes --repo "${GITHUB_REPOSITORY}"
+          gh release create "$tag" release-assets/*.spk --latest \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "MoviePilot v${VERSION} for DSM 7.2 (DS918+ / x86_64)" \
+            --notes "适用于群晖 DSM 7.2 x86_64（含 DS918+ / Apollolake）。依赖：Node.js 22、Python 3.14、FFmpeg 8。"
+
+  notify-failure:
+    needs: [resolve, cross, build, release]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 失败告警（配置 WEBHOOK_URL 后生效，支持企业微信/钉钉机器人）
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WEBHOOK_URL" ] || { echo "未配置 WEBHOOK_URL，跳过通知"; exit 0; }
+          curl -fsS -X POST "$WEBHOOK_URL" \
+            -H 'Content-Type: application/json' \
+            -d "{\"msgtype\":\"text\",\"text\":{\"content\":\"MoviePilot SPK 自动构建失败：$RUN_URL\"}}"
