@@ -18,6 +18,7 @@ def rules(text):
         raise ValueError('Official plugin rules changed: review required; refusing a v2/v3 fallback')
     # Reject additional commands: unknown changes must not silently use stale rules.
     known = [
+        r'ARG TARGETARCH',
         r'ARG MOVIEPILOT_PLUGINS_REF="[A-Za-z0-9_./-]+"', r'RUN set -eu;',
         r'test -n "\$\{MOVIEPILOT_PLUGINS_REF\}";',
         r'curl -fsSL "https://github.com/jxxghp/MoviePilot-Plugins/archive/\$\{MOVIEPILOT_PLUGINS_REF\}.zip" -o /tmp/plugins.zip;',
@@ -28,6 +29,16 @@ def rules(text):
         r"jq -r 'to_entries\[\] \| select\(\.value\.v\d+ == true\) \| \.key' \"\$\{plugin_root\}/package.json\" \| awk '\{print tolower\(\$0\)\}' \|",
         r'while read -r plugin_id; do', r'if \[ ! -d "/plugins/\$\{plugin_id\}" \]; then',
         r'cp -a "\$\{plugin_root\}/plugins/\$\{plugin_id\}" /plugins/;', r'fi;', r'done',
+        # v3.3.10+: LunaTV removes the non-native N_m3u8DL-RE archive by TARGETARCH.
+        r'case "\$\{TARGETARCH:-\$\(uname -m\)\}" in',
+        r'arm64\|aarch64\) native=arm64; other=x64 ;;',
+        r'amd64\|x86_64\) native=x64; other=arm64 ;;',
+        r'\*\) exit 0 ;;',
+        r'esac;',
+        r'for archive in /plugins/lunatvsource/vendor/n_m3u8dl_re/N_m3u8DL-RE_\*_linux-"\$\{native\}"_\*\.tar\.gz; do',
+        r'\[ -s "\$archive" \] \|\| continue;',
+        r'counterpart="\$\{archive%_linux-\*\}_linux-\$\{other\}_\$\{archive##\*_linux-\$\{native\}_\}";',
+        r'if \[ -f "\$counterpart" \]; then rm -- "\$counterpart"; fi;',
     ]
     for line in stage.splitlines():
         line = line.strip().removesuffix('\\').strip()
@@ -52,6 +63,11 @@ def copy_plugins(source, destination, directory, flag):
                 raise ValueError(f'Unsafe plugin id: {name}')
             if not (destination / plugin_id).is_dir():
                 shutil.copytree(source / 'plugins' / plugin_id, destination / plugin_id)
+    # Mirror official Dockerfile TARGETARCH=amd64 cleanup for x86_64 SPK.
+    vendor = destination / 'lunatvsource' / 'vendor' / 'n_m3u8dl_re'
+    if vendor.is_dir():
+        for archive in vendor.glob('N_m3u8DL-RE_*_linux-arm64_*.tar.gz'):
+            archive.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':
