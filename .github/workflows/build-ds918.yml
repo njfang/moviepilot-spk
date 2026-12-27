@@ -97,12 +97,15 @@ jobs:
     needs: [resolve, build]
     if: needs.resolve.outputs.should_build == 'true' && needs.build.result == 'success'
     runs-on: ubuntu-latest
+    outputs:
+      spk_name: ${{ steps.publish.outputs.spk_name }}
     steps:
       - uses: actions/download-artifact@v6
         with:
           name: moviepilot-spk-x86_64-DSM7.2
           path: release-assets
       - name: 发布 Release
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -110,6 +113,8 @@ jobs:
           tag="moviepilot-v${VERSION}"
           count="$(find release-assets -maxdepth 1 -type f -name '*.spk' | wc -l)"
           [ "${count}" -eq 1 ] || { echo "SPK 数量异常：${count}/1"; exit 1; }
+          spk="$(basename release-assets/*.spk)"
+          echo "spk_name=${spk}" >> "${GITHUB_OUTPUT}"
           gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 && \
             gh release delete "${tag}" --yes --repo "${GITHUB_REPOSITORY}"
           gh release create "$tag" release-assets/*.spk --latest \
@@ -117,17 +122,39 @@ jobs:
             --title "MoviePilot v${VERSION} for DSM 7.2 (DS918+ / x86_64)" \
             --notes "适用于群晖 DSM 7.2 x86_64（含 DS918+ / Apollolake）。依赖：Node.js 22、Python 3.14、FFmpeg 8。"
 
-  notify-failure:
+  notify-result:
     needs: [resolve, cross, build, release]
-    if: failure()
+    if: always() && (needs.resolve.outputs.should_build == 'true' || needs.resolve.result == 'failure')
     runs-on: ubuntu-latest
     steps:
-      - name: 失败告警（配置 WEBHOOK_URL 后生效，支持企业微信/钉钉机器人）
+      - name: 构建成功/失败均通知 NAS（现有企业微信通道转发）
         env:
-          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          NAS_BUILD_NOTIFY_URL: ${{ secrets.NAS_BUILD_NOTIFY_URL }}
+          NAS_BUILD_NOTIFY_TOKEN: ${{ secrets.NAS_BUILD_NOTIFY_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_RESULT: ${{ needs.release.result }}
+          SPK_NAME: ${{ needs.release.outputs.spk_name }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          WORKFLOW: build-ds918.yml
         run: |
-          [ -n "$WEBHOOK_URL" ] || { echo "未配置 WEBHOOK_URL，跳过通知"; exit 0; }
-          curl -fsS -X POST "$WEBHOOK_URL" \
+          [ -n "$NAS_BUILD_NOTIFY_URL" ] && [ -n "$NAS_BUILD_NOTIFY_TOKEN" ] || { echo "未配置 NAS 构建通知 Secrets，跳过"; exit 0; }
+          if [ "$RELEASE_RESULT" = "success" ]; then
+            STATUS="success"
+            ASSET="$SPK_NAME"
+            MESSAGE="SPK 已生成并发布 Release"
+          else
+            STATUS="failure"
+            ASSET=""
+            MESSAGE="构建或发布失败，请查看运行记录"
+          fi
+          RELEASE_URL=""
+          if [ -n "$VERSION" ]; then
+            RELEASE_URL="https://github.com/$REPO/releases/tag/moviepilot-v$VERSION"
+          fi
+          curl -fsS -X POST "$NAS_BUILD_NOTIFY_URL" \
             -H 'Content-Type: application/json' \
-            -d "{\"msgtype\":\"text\",\"text\":{\"content\":\"MoviePilot SPK 自动构建失败：$RUN_URL\"}}"
+            -H "X-GitHub-Build-Token: $NAS_BUILD_NOTIFY_TOKEN" \
+            -d "{\"status\":\"$STATUS\",\"repo\":\"$REPO\",\"version\":\"$VERSION\",\"workflow\":\"$WORKFLOW\",\"runId\":\"$RUN_ID\",\"runUrl\":\"$RUN_URL\",\"asset\":\"$ASSET\",\"message\":\"$MESSAGE\",\"releaseUrl\":\"$RELEASE_URL\"}" \
+            || echo "NAS 构建通知发送失败，不影响工作流结果"
